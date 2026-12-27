@@ -1,0 +1,16 @@
+Package {
+    name: "oxia_blood"
+    version: "0.1.1"
+    toolchain: "0.0.24"
+    entry: "oxia_blood.main"
+    deps: [
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["grpc", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["grpc", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["grpc", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

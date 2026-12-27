@@ -1,0 +1,62 @@
+namespace oxia_blood
+
+test "write preserves presence of shard and expected version zero" {
+    let got = request(0, "k", .Put { value: [118], expected: .Some(0) })
+    let want: Vec<u8> = [8, 0, 18, 8, 10, 1, 107, 18, 1, 118, 24, 0]
+    assert std.bytes.cmp(got.view_of(), want.view_of()) is .Equal
+    let unconditional = request(0, "k", .Put { value: [118], expected: .None })
+    assert unconditional.len() + 2 == got.len()
+}
+
+test "conditional delete includes version zero" {
+    let got = request(0, "k", .Delete { expected: .Some(0) })
+    let want: Vec<u8> = [8, 0, 26, 5, 10, 1, 107, 16, 0]
+    assert std.bytes.cmp(got.view_of(), want.view_of()) is .Equal
+}
+
+test "read accepts a zero version, empty bytes and a future unknown field" {
+    let bytes: Vec<u8> = [10, 6, 18, 0, 26, 0, 80, 9]
+    let r = decode(bytes.view_of(), .Read)?
+    assert r.version.id == 0
+    assert r.value.is_empty()
+}
+
+test "an empty result, missing version, truncated bytes or duplicate results cannot succeed" {
+    let bad: Vec<Vec<u8>> = [[], [10, 0], [10, 9, 18], [10, 2, 18, 0, 10, 2, 18, 0]]
+    for raw in bad {
+        let rejected = try {
+            let _ = decode(raw.view_of(), .Read)?
+            false
+        } catch {
+            proto.Error { .. } => true
+            grpc.Status { code: .DataLoss, .. } => true
+            e => fail e
+        }
+        assert rejected
+    }
+}
+
+test "missing key and stale version preserve distinct statuses" {
+    let missing = try check_status(1)
+    let stale = try check_status(2)
+    assert missing is .Err(grpc.Status { code: .NotFound, .. })
+    assert stale is .Err(grpc.Status { code: .Aborted, .. })
+}
+
+test "a discovered leader requires explicit trust" {
+    let cfg = Config { leaders: ["node-2:6648"] }
+    assert permitted(cfg, "127.0.0.1:6648")
+    assert permitted(cfg, "node-2:6648")
+    assert !permitted(cfg, "unlisted:6648")
+}
+
+test "router handles inclusive upper bounds and unknown routing gaps" {
+    let routes: Vec<Route> = [
+        Route { shard: 1, low: 0, high: 0x892f3950 },
+        Route { shard: 2, low: 0x892f3951, high: 0xffffffff },
+    ]
+    assert locate(routes, "abc")?.shard == 1
+    let empty: Vec<Route> = []
+    let result = try locate(empty, "abc")
+    assert result.is_err()
+}

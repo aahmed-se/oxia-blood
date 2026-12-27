@@ -1,0 +1,103 @@
+namespace oxia_blood
+
+priv const USAGE: str = "oxia-blood routes | get KEY | put KEY TEXT | put64 KEY BASE64 | create KEY TEXT | ensure KEY TEXT | cas KEY VERSION TEXT | delete KEY [VERSION] | list START END"
+
+@derive(std.Json)
+priv struct Value {
+    version: Version
+    text: Option<str>
+    base64: str
+}
+
+priv fn parse_version(s: str) -> i64 fails { grpc.Status } {
+    let n = std.num.parse_i64(s) ?? fail grpc.Status.invalid_argument("invalid version")
+    if n < 0 { fail grpc.Status.invalid_argument("negative version") }
+    n
+}
+
+priv fn run(args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    let cmd = args[0]
+    let n = args.len()
+    let ok = match cmd {
+        "routes" => n == 1
+        "get" => n == 2
+        "delete" => n == 2 || n == 3
+        "cas" => n == 4
+        "put" | "create" | "put64" | "ensure" | "list" => n == 3
+        _ => false
+    }
+    if !ok { fail grpc.Status.invalid_argument(USAGE) }
+    let addr = std.sys.Env.var_non_empty("OXIA_ADDR") ?? "127.0.0.1:6648"
+    let ns = std.sys.Env.var_non_empty("OXIA_NAMESPACE") ?? "default"
+    let leaders = std.sys.Env.var_non_empty("OXIA_LEADERS") ?? ""
+    let cfg = Config { address: addr, ns, leaders: std.text.split(leaders, ",") }
+    let c = Client.open(move cfg)?
+    defer Client.close(move c)
+    match cmd {
+        "routes" => std.json.encode(c.routes())
+        "get" => {
+            let r = c.get(args[1])?
+            let decoded = try std.text.from_utf8_slice(r.value.view_of())
+            let text: Option<str> = match decoded {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+            std.json.encode(Value { version: r.version, text, base64: std.enc.base64_str(r.value.view_of(), .Standard) })
+        }
+        "list" => std.json.encode(c.list(args[1], args[2])?)
+        "delete" => {
+            let expected: Option<i64> = if n == 3 { .Some(parse_version(args[2])?) } else { .None }
+            c.delete(args[1], expected)?
+            "{\"deleted\":true}"
+        }
+        _ => {
+            let expected: Option<i64> = match cmd {
+                "cas" => .Some(parse_version(args[2])?)
+                "create" => .Some(-1)
+                _ => .None
+            }
+            let data = std.bytes.of_str(args[n - 1])
+            let bytes = if cmd == "put64" {
+                std.enc.base64_decode_vec(data.view_of(), .Standard) ?? fail grpc.Status.invalid_argument("invalid base64")
+            } else { move data }
+            let version = if cmd == "ensure" {
+                c.ensure(args[1], bytes.view_of())?
+            } else {
+                c.put(args[1], bytes.view_of(), expected)?
+            }
+            std.json.encode(version)
+        }
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.sys.Env }
+{
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    provide { http.DnsLookup } {
+        try {
+            let json = run(args)?
+            let data = std.bytes.of_str("$json\n")
+            std.sys.Stdio.write_out(data.view_of())?
+            0
+        } catch {
+            grpc.Status { code, message, .. } => {
+                std.sys.Stdio.eprintln("${std.text.show(code)} $message")
+                match code {
+                    .NotFound => 3
+                    .Aborted | .AlreadyExists => 4
+                    .InvalidArgument => 2
+                    _ => 1
+                }
+            }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Output failed"); 1 }
+        }
+    }
+}

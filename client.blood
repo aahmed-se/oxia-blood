@@ -1,0 +1,208 @@
+namespace oxia_blood
+
+priv const ASSIGN: str = "/io.oxia.proto.v1.OxiaClient/GetShardAssignments"
+priv const WRITE: str = "/io.oxia.proto.v1.OxiaClient/WriteStream"
+priv const READ: str = "/io.oxia.proto.v1.OxiaClient/Read"
+priv const LIST: str = "/io.oxia.proto.v1.OxiaClient/List"
+
+pub struct Config {
+    pub address: str = "127.0.0.1:6648"
+    pub ns: str = "default"
+    pub timeout_ms: u64 = 5000
+    // Extra trusted host:port addresses that may be advertised as leaders.
+    pub leaders: Vec<str> = []
+}
+
+pub struct Client {
+    priv cfg: Config
+    priv ch: grpc.Channel
+    priv connected: str
+    priv routes: Vec<Route>
+}
+
+priv fn connect(addr: str, timeout: u64) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    let parts = std.text.split(addr, ":")
+    if parts.len() != 2 || parts[0].is_empty() { fail grpc.Status.invalid_argument("expected host:port") }
+    let port = std.num.parse_u16(parts[1]) ?? fail grpc.Status.invalid_argument("invalid port")
+    if port == 0 { fail grpc.Status.invalid_argument("invalid port") }
+    let config = grpc.ChannelConfig.cleartext(parts[0], port)?
+        .with_private_ips().with_connect_timeout_ms(timeout).with_default_timeout_ms(timeout)
+    grpc.Channel.open(move config)?
+}
+
+priv fn discover(mut ch: grpc.Channel, ns: str) -> Vec<Route>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status }
+{
+    let req = assignment_request(ns)
+    let rx = ch.server_stream(ASSIGN, req.view_of(), grpc.CallOptions.default())?
+    defer grpc.Channel.release(mut ch, rx)
+    let reply = ch.recv(rx)? ?? fail grpc.Status.data_loss("empty assignment stream")
+    let routes = try { assignments(reply.view_of(), ns)? } catch {
+        proto.Error { .. } => fail grpc.Status.data_loss("bad shard assignments")
+        e => fail e
+    }
+    routes.sort_by_key { r => r.low }
+    let next = 0u64
+    for r in routes {
+        if r.shard < 0 || r.leader.is_empty() || r.low.to_u64() != next || r.low > r.high {
+            fail grpc.Status.unavailable("incomplete shard assignments")
+        }
+        next = r.high.to_u64() + 1
+    }
+    if next != 4294967296 { fail grpc.Status.unavailable("incomplete shard coverage") }
+    routes
+}
+
+pub fn Client.open(move cfg: Config) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    if cfg.ns.is_empty() || cfg.timeout_ms == 0 || cfg.timeout_ms > 3600000 {
+        fail grpc.Status.invalid_argument("invalid namespace or timeout")
+    }
+    let connected = cfg.address.clone()
+    let ch = connect(connected, cfg.timeout_ms)?
+    errdefer grpc.Channel.close(move ch)
+    let routes = discover(mut ch, cfg.ns)?
+    Client { cfg: move cfg, ch: move ch, connected, routes }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    grpc.Channel.close(move c.ch)
+}
+
+pub fn Client.routes(c: Client) -> Vec<Route> { c.routes.clone() }
+
+priv fn permitted(cfg: Config, addr: str) -> bool {
+    if addr == cfg.address { return true }
+    for leader in cfg.leaders { if addr == leader { return true } }
+    // Oxia standalone advertises the numeric form of localhost.
+    let p = std.text.split(cfg.address, ":")
+    if p.len() == 2 && p[0] == "localhost" && addr == "127.0.0.1:${p[1]}" { return true }
+    false
+}
+
+priv fn select_leader(mut c: Client, route: Route)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    if route.leader == c.connected { return }
+    if !permitted(c.cfg, route.leader) {
+        fail grpc.Status.permission_denied("unlisted leader ${route.leader}")
+    }
+    let fresh = connect(route.leader, c.cfg.timeout_ms)?
+    let old = std.mem.replace(mut c.ch, move fresh)
+    grpc.Channel.close(move old)
+    c.connected = route.leader.clone()
+}
+
+priv fn options(ns: str, shard: i64) -> grpc.CallOptions fails { grpc.Status } {
+    let meta = grpc.Metadata.new()
+    meta.append("namespace", ns)?
+    meta.append("shard-id", "$shard")?
+    grpc.CallOptions.default().with_metadata(move meta)
+}
+
+priv fn response(mut ch: grpc.Channel, req: [u8], move opts: grpc.CallOptions, read: bool)
+    -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status }
+{
+    if read {
+        let rx = ch.server_stream(READ, req, move opts)?
+        defer grpc.Channel.release(mut ch, rx)
+        let data = ch.recv(rx)? ?? fail grpc.Status.data_loss("empty read response")
+        if ch.recv(rx)?.is_some() { fail grpc.Status.data_loss("extra read response") }
+        return move data
+    }
+    let (tx, rx) = ch.bidi_stream(WRITE, move opts)?
+    defer grpc.Channel.release(mut ch, rx)
+    // Oxia may close the RPC on request EOF. Wait for the write acknowledgment first.
+    ch.send(tx, req)?
+    let data = ch.recv(rx)? ?? fail grpc.Status.data_loss("empty write response")
+    ch.half_close(tx)?
+    if ch.recv(rx)?.is_some() { fail grpc.Status.data_loss("extra write response") }
+    data
+}
+
+priv fn call(mut c: Client, key: str, op: Command) -> Record
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    if key.is_empty() { fail grpc.Status.invalid_argument("empty key") }
+    let route = locate(c.routes, key)?
+    select_leader(mut c, route)?
+    let req = request(route.shard, key, op)
+    let opts = options(c.cfg.ns, route.shard)?
+    let data = response(mut c.ch, req.view_of(), move opts, op is .Read)?
+    try { decode(data.view_of(), op)? } catch {
+        proto.Error { .. } => fail grpc.Status.data_loss("malformed response")
+        e => fail e
+    }
+}
+
+pub fn Client.get(mut c: Client, key: str) -> Record
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    call(mut c, key, .Read)?
+}
+
+/// Pass .None for an unconditional put, .Some(-1) for create only, or the current version.
+pub fn Client.put(mut c: Client, key: str, value: [u8], expected: Option<i64>) -> Version
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    let record = call(mut c, key, .Put { value: value.to_vec(), expected })?
+    record.version
+}
+
+pub fn Client.delete(mut c: Client, key: str, expected: Option<i64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    let _ = call(mut c, key, .Delete { expected })?
+}
+
+/// Collect [start, end) from every shard. Sort the merged keys lexically.
+pub fn Client.list(mut c: Client, start: str, end: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    let keys: Vec<str> = []
+    for i in 0..c.routes.len() {
+        let route = c.routes[i].clone()
+        select_leader(mut c, route)?
+        let req = list_request(route.shard, start, end)
+        let opts = options(c.cfg.ns, route.shard)?
+        let rx = c.ch.server_stream(LIST, req.view_of(), move opts)?
+        defer grpc.Channel.release(mut c.ch, rx)
+        while c.ch.recv(rx)? is .Some(data) {
+            append_keys(data.view_of(), mut keys) ?? fail grpc.Status.data_loss("malformed list response")
+        }
+    }
+    keys.sort()
+    keys
+}
+
+/// Use a stable, immutable key for a single logical request. A repeated
+/// invocation with the original bytes returns the stored version. We never
+/// replay a write on a transport failure. The caller controls retries.
+pub fn Client.ensure(mut c: Client, key: str, value: [u8]) -> Version
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status }
+{
+    try {
+        c.put(key, value, .Some(-1))?
+    } catch {
+        grpc.Status { code: .Aborted, .. } => {
+            let current = c.get(key)?
+            if current.version.modifications != 0 || !(std.bytes.cmp(current.value.view_of(), value) is .Equal) {
+                fail grpc.Status.already_exists("key exists with a different value or was modified")
+            }
+            current.version
+        }
+        other => fail other
+    }
+}

@@ -1,0 +1,169 @@
+namespace oxia_blood
+
+// Field numbers from io.oxia.proto.v1 (common/proto/client.proto).
+// An explicit zero shard and an expected version of zero must stay present.
+priv fn assignment_request(ns: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, ns)
+    w.finish()
+}
+
+priv enum Command {
+    Read
+    Put { value: Vec<u8>, expected: Option<i64> }
+    Delete { expected: Option<i64> }
+}
+
+priv fn request(shard: i64, key: str, op: Command) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_int64(1, shard)
+    let pos = if op is .Delete { w.begin_message(3) } else { w.begin_message(2) }
+    w.string(1, key)
+    match op {
+        .Read => w.bool(2, true)
+        .Put { value, expected } => {
+            w.bytes(2, value.view_of())
+            if expected is .Some(v) { w.present_int64(3, v) }
+        }
+        .Delete { expected } => {
+            if expected is .Some(v) { w.present_int64(2, v) }
+        }
+    }
+    w.end_message(if op is .Delete { 3 } else { 2 }, pos)
+    w.finish()
+}
+
+priv fn list_request(shard: i64, start: str, end: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_int64(1, shard)
+    w.string(2, start)
+    w.string(3, end)
+    w.finish()
+}
+
+@derive(Show, std.Json)
+pub struct Route {
+    pub shard: i64 = 0
+    pub leader: str = ""
+    pub low: u32 = 0
+    pub high: u32 = 0
+}
+
+priv fn decode_route(data: [u8]) -> Route fails { proto.Error } {
+    let route = Route {}
+    let r = proto.Reader.new(data, proto.Options {})?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => route.shard = r.int64(data, f)?
+            2 => route.leader = r.string(data, f)?
+            3 => {
+                let bounds = r.child(data, f)?
+                while bounds.next(data)? is .Some(b) {
+                    if b.number() == 1 { route.low = bounds.fixed32(data, b)? }
+                    if b.number() == 2 { route.high = bounds.fixed32(data, b)? }
+                }
+            }
+            _ => {}
+        }
+    }
+    route
+}
+
+priv fn assignments(data: [u8], ns: str) -> Vec<Route> fails { proto.Error, grpc.Status } {
+    let routes: Vec<Route> = []
+    let router = 0i32
+    let root = proto.Reader.new(data, proto.Options {})?
+    while root.next(data)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let entry = root.child(data, f)?
+        let name = ""
+        let items: Vec<Route> = []
+        let mode = 0i32
+        while entry.next(data)? is .Some(v) {
+            if v.number() == 1 { name = entry.string(data, v)? }
+            if v.number() == 2 {
+                let group = entry.child(data, v)?
+                while group.next(data)? is .Some(g) {
+                    if g.number() == 1 { items.push(decode_route(group.bytes_view(data, g)?)?) }
+                    if g.number() == 2 { mode = group.enum_i32(data, g)? }
+                }
+            }
+        }
+        if name == ns { routes = move items; router = mode }
+    }
+    if routes.is_empty() { fail grpc.Status.not_found("no shards for namespace") }
+    if router != 1 { fail grpc.Status.unimplemented("unsupported key router") }
+    routes
+}
+
+@derive(Copy, Show, std.Json)
+pub struct Version {
+    pub id: i64 = 0
+    pub modifications: i64 = 0
+    pub created_ms: u64 = 0
+    pub modified_ms: u64 = 0
+}
+
+pub struct Record {
+    pub version: Version
+    pub value: Vec<u8>
+}
+
+priv fn read_version(data: [u8]) -> Version fails { proto.Error } {
+    let v = Version {}
+    let r = proto.Reader.new(data, proto.Options {})?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => v.id = r.int64(data, f)?
+            2 => v.modifications = r.int64(data, f)?
+            3 => v.created_ms = r.fixed64(data, f)?
+            4 => v.modified_ms = r.fixed64(data, f)?
+            _ => {}
+        }
+    }
+    v
+}
+
+priv fn check_status(code: i32) fails { grpc.Status } {
+    match code {
+        0 => {}
+        1 => fail grpc.Status.not_found("key does not exist")
+        2 => fail grpc.Status.aborted("expected version did not match")
+        3 => fail grpc.Status.failed_precondition("session does not exist")
+        _ => fail grpc.Status.unknown("Oxia status $code")
+    }
+}
+
+priv fn decode(data: [u8], op: Command) -> Record fails { proto.Error, grpc.Status } {
+    let outer = proto.Reader.new(data, proto.Options {})?
+    let wanted = if op is .Delete { 2u32 } else { 1u32 }
+    let seen = false
+    let status = 0i32
+    let version: Option<Version> = .None
+    let value: Vec<u8> = []
+    while outer.next(data)? is .Some(item) {
+        if item.number() != wanted { continue }
+        if seen { fail grpc.Status.data_loss("multiple operation responses") }
+        seen = true
+        let r = outer.child(data, item)?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1 => status = r.enum_i32(data, f)?
+                2 => if !(op is .Delete) { version = .Some(read_version(r.bytes_view(data, f)?)?) }
+                3 => if op is .Read { value = r.bytes(data, f)? }
+                _ => {}
+            }
+        }
+    }
+    if !seen { fail grpc.Status.data_loss("missing operation response") }
+    check_status(status)?
+    if version.is_none() && !(op is .Delete) { fail grpc.Status.data_loss("missing version") }
+    Record { version: version ?? Version {}, value }
+}
+
+priv fn append_keys(data: [u8], mut keys: Vec<str>) fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { keys.push(r.string(data, f)?) }
+    }
+}

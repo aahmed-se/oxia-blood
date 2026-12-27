@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/oxia_blood
+/oxia-blood
+
+.DS_Store
+__pycache__/
+.env

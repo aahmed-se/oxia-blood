@@ -1,0 +1,116 @@
+namespace oxia_blood
+
+// Oxia takes the low 32 bits of the seed-zero XXH3-64 non-cryptographic
+// hash, as in common/hash/hash.go. Scalar implementation of the published
+// xxHash specification, https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md
+priv const P1: u64 = 0x9e3779b185ebca87
+priv const P2: u64 = 0xc2b2ae3d27d4eb4f
+priv const P3: u64 = 0x165667b19e3779f9
+
+// The published 192-byte default table, in byte order.
+priv const MIX_TABLE: str = "b8fe6c3923a44bbe7c01812cf721ad1cded46de9839097db7240a4a4b7b3671fcb79e64eccc0e578825ad07dccff7221b8084674f743248ee03590e6813a264c3c2852bb91c300cb88d0658b1b532ea371644897a20df94e3819ef46a9deacd8a8fa763fe39c343ff9dcbbc7c70b4f1d8a51e04bcdb45931c89f7ec9d9787364eac5ac8334d3ebc3c581a0fffa1363eb170ddd51b7f0da49d316552629d4689e2b16be587d47a1fc8ff8b8d17ad031ce45cb3a8f95160428afd7fbcabb4b407e"
+
+priv fn word(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, i) }
+priv fn small(b: [u8], i: u64) -> u64 { std.bytes.load_u32_le(b, i).to_u64() }
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let v = (x ^ (x >> 37)) * 0x165667919e3779f9
+    v ^ (v >> 32)
+}
+
+@overflow(wrap)
+priv fn short_mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 33)) * P2
+    let b = (a ^ (a >> 29)) * P3
+    b ^ (b >> 32)
+}
+
+priv fn folded(a: u64, b: u64) -> u64 {
+    let product = std.u64.mul_wide(a, b)
+    product.hi ^ product.lo
+}
+
+priv fn pair(b: [u8], at: u64, table: [u8], off: u64) -> u64 {
+    folded(word(b, at) ^ word(table, off), word(b, at + 8) ^ word(table, off + 8))
+}
+
+@overflow(wrap)
+priv fn stripe(mut acc: Vec<u64>, b: [u8], at: u64, table: [u8], base: u64) {
+    for i in 0..8 {
+        let raw = word(b, at + i * 8)
+        let lane = raw ^ word(table, base + i * 8)
+        acc[i ^ 1] += raw
+        acc[i] += (lane & 0xffffffff) * (lane >> 32)
+    }
+}
+
+@overflow(wrap)
+priv fn route_hash(b: [u8], table: [u8]) -> u64 {
+    let n = b.len()
+    if n == 0 { return short_mix(word(table, 56) ^ word(table, 64)) }
+    if n <= 3 {
+        let bits = (b[0].to_u64() << 16) | (b[n / 2].to_u64() << 24) |
+                   (n << 8) | b[n - 1].to_u64()
+        return short_mix(bits ^ small(table, 0) ^ small(table, 4))
+    }
+    if n <= 8 {
+        let input = (small(b, 0) << 32) | small(b, n - 4)
+        let x = input ^ word(table, 8) ^ word(table, 16)
+        let m = 0x9fb21c651e98df25u64
+        let u = (x ^ x.rotate_left(49) ^ x.rotate_left(24)) * m
+        let v = (u ^ ((u >> 35) + n)) * m
+        return v ^ (v >> 28)
+    }
+    if n <= 16 {
+        let a = word(b, 0) ^ word(table, 24) ^ word(table, 32)
+        let z = word(b, n - 8) ^ word(table, 40) ^ word(table, 48)
+        return mix(n + a.swap_bytes() + z + folded(a, z))
+    }
+    let sum = n * P1
+    if n <= 128 {
+        for i in 0..((n + 31) / 32) {
+            sum += pair(b, 16 * i, table, 32 * i)
+            sum += pair(b, n - 16 * (i + 1), table, 32 * i + 16)
+        }
+        return mix(sum)
+    }
+    if n <= 240 {
+        for i in 0..8 { sum += pair(b, 16 * i, table, 16 * i) }
+        sum = mix(sum)
+        for i in 8..(n / 16) { sum += pair(b, 16 * i, table, 3 + (i - 8) * 16) }
+        return mix(sum + pair(b, n - 16, table, 119))
+    }
+    let acc: Vec<u64> = [0xc2b2ae3d, P1, P2, P3, 0x85ebca77c2b2ae63,
+                         0x85ebca77, 0x27d4eb2f165667c5, 0x9e3779b1]
+    for i in 0..((n - 1) / 64) {
+        stripe(mut acc, b, 64 * i, table, 8 * (i % 16))
+        if i % 16 == 15 {
+            for j in 0..8 {
+                let x = acc[j]
+                acc[j] = (x ^ (x >> 47) ^ word(table, 128 + 8 * j)) * 0x9e3779b1
+            }
+        }
+    }
+    stripe(mut acc, b, n - 64, table, 121)
+    for i in 0..4 {
+        sum += folded(acc[2 * i] ^ word(table, 11 + 16 * i),
+                      acc[2 * i + 1] ^ word(table, 19 + 16 * i))
+    }
+    mix(sum)
+}
+
+priv fn locate(routes: Vec<Route>, key: str) -> Route fails { grpc.Status } {
+    if routes.len() == 1 { return routes[0].clone() }
+    let bytes = std.bytes.of_str(key)
+    let table = std.enc.hex_decode_vec(MIX_TABLE) ?? fail grpc.Status.internal("invalid XXH3 table")
+    let h = (route_hash(bytes.view_of(), table.view_of()) & 0xffffffff).to_u32()
+    let lo = 0u64
+    let hi = routes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if routes[mid].high < h { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= routes.len() || routes[lo].low > h { fail grpc.Status.unavailable("no matching shard") }
+    routes[lo].clone()
+}
